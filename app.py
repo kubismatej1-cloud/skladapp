@@ -255,7 +255,7 @@ def scrape_novydvur_eshop(start_url="https://obchod.novydvur.cz/"):
     progress_bar.empty()
     return extracted_items
 
-# --- PŘIHLÁŠENÍ PODLE HESLA KONKRÉTNÍHO SPRÁVCE NEBO ADMINA ---
+# --- PŘIHLÁŠENÍ ---
 if "role" not in st.session_state:
     st.session_state["role"] = None
 if "my_sklad_id" not in st.session_state:
@@ -318,7 +318,7 @@ with col_h1:
     else:
         my_name = sklad_id_to_name.get(my_sklad_id, "Můj sklad")
         st.title(f"📦 {my_name}")
-        st.caption("👤 Přihlášen jako správce tohoto skladu (můžete upravovat pouze svůj sklad a poptávat od kolegů)")
+        st.caption("👤 Přihlášen jako správce tohoto skladu")
 with col_h2:
     st.write("")
     if st.button("Odhlásit se"):
@@ -327,24 +327,138 @@ with col_h2:
         st.session_state["cart"] = []
         st.rerun()
 
-# --- JEDNODUCHÉ ZÁLOŽKY ---
+# --- VYSKAKOVACÍ DETAIL PRODUKTU (MODÁLNÍ OKNO PO KLIKNUTÍ NA KARTU) ---
+@st.dialog("Detail produktu")
+def show_product_modal(pid, target_sklad_for_edit):
+    prod_rows = df_katalog[df_katalog["produkt_id"].astype(str) == str(pid)]
+    if prod_rows.empty:
+        st.error("Produkt nebyl nalezen.")
+        return
+    prod = prod_rows.iloc[0]
+    nazev = str(prod["nazev"])
+    gramaz = str(prod["varianta_gramaz"])
+    kat = str(prod["kategorie"])
+    kod = str(prod["kod_produktu"])
+    url_zdroj = str(prod.get("url_zdroj", "")).strip()
+    img_url = str(prod.get("obrazek_url", "")).strip()
+    cena_ks = float(prod["cena"]) if str(prod["cena"]).replace(".", "", 1).isdigit() else 0.0
+
+    c1, c2 = st.columns([1.2, 2])
+    with c1:
+        if img_url:
+            st.image(img_url, use_container_width=True)
+        else:
+            st.markdown("### 📦")
+    with c2:
+        st.markdown(f"### {nazev}")
+        st.write(f"**Gramáž / varianta:** {gramaz}")
+        st.write(f"**Kategorie:** {kat}")
+        if kod:
+            st.write(f"**Kód produktu:** `{kod}`")
+        st.write(f"**Cena:** {cena_ks:,.0f} Kč".replace(",", " "))
+        if url_zdroj:
+            st.link_button("🌐 Otevřít na e-shopu Nový Dvůr", url_zdroj)
+
+    st.divider()
+    st.markdown("#### 📊 Dostupnost na skladech:")
+    p_zasoby = df_zasoby[df_zasoby["produkt_id"].astype(str) == str(pid)]
+    my_cur_qty = 0
+    for sid, sname in sklad_id_to_name.items():
+        s_row = p_zasoby[p_zasoby["sklad_id"].astype(str) == sid]
+        cnt = int(pd.to_numeric(s_row["pocet"], errors="coerce").fillna(0).sum())
+        if sid == target_sklad_for_edit:
+            my_cur_qty = cnt
+        if cnt > 0:
+            st.write(f"✅ **{sname}:** {cnt} ks")
+        else:
+            st.write(f"⭕ {sname}: 0 ks")
+
+    # Ovládání mého skladu přímo z detailu produktu
+    if target_sklad_for_edit:
+        st.divider()
+        st.markdown(f"#### ✏️ Upravit stav na skladu: {sklad_id_to_name.get(target_sklad_for_edit, '')}")
+        st.caption(f"Aktuálně máte na skladě: **{my_cur_qty} ks**")
+        qty_m = st.number_input("Počet kusů:", min_value=1, value=1, step=1, key=f"modal_qty_{pid}")
+        b_col1, b_col2 = st.columns(2)
+        with b_col1:
+            if st.button("➕ Naskladnit (přidat)", type="primary", use_container_width=True, key=f"m_add_{pid}"):
+                update_stock(target_sklad_for_edit, pid, qty_m, set_exact=False)
+                append_row_to_sheet("Zadosti_a_Historie", [
+                    str(uuid.uuid4())[:8], datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    "PRIJEM", "SCHVALENO", "", target_sklad_for_edit, pid, qty_m,
+                    f"Přidáno +{qty_m} ks ({sklad_id_to_name[target_sklad_for_edit]})"
+                ])
+                clear_cache()
+                st.rerun()
+        with b_col2:
+            if my_cur_qty > 0:
+                if st.button("➖ Odebrat (prodáno)", use_container_width=True, key=f"m_sub_{pid}"):
+                    odebrat = min(my_cur_qty, qty_m)
+                    update_stock(target_sklad_for_edit, pid, -odebrat, set_exact=False)
+                    append_row_to_sheet("Zadosti_a_Historie", [
+                        str(uuid.uuid4())[:8], datetime.now().strftime("%Y-%m-%d %H:%M"),
+                        "VYDEJ", "SCHVALENO", target_sklad_for_edit, "", pid, odebrat,
+                        f"Odebráno/prodáno -{odebrat} ks ({sklad_id_to_name[target_sklad_for_edit]})"
+                    ])
+                    clear_cache()
+                    st.rerun()
+
+# --- POMOCNÁ FUNKCE PRO VYKRESLENÍ E-SHOPOVÉ MŘÍŽKY KARET ---
+def render_product_grid(df_products, stock_map_for_badge, target_sklad_for_edit, key_prefix, cols_count=4):
+    if df_products.empty:
+        st.info("Žádné produkty k zobrazení.")
+        return
+
+    rows_list = list(df_products.iterrows())
+    for i in range(0, len(rows_list), cols_count):
+        cols = st.columns(cols_count)
+        for j in range(cols_count):
+            if i + j < len(rows_list):
+                _, prod = rows_list[i + j]
+                pid = str(prod["produkt_id"])
+                nazev = str(prod["nazev"])
+                gramaz = str(prod["varianta_gramaz"])
+                img_url = str(prod.get("obrazek_url", "")).strip()
+                cena_ks = float(prod["cena"]) if str(prod["cena"]).replace(".", "", 1).isdigit() else 0.0
+                ks_info = stock_map_for_badge.get(pid, None)
+
+                with cols[j]:
+                    with st.container(border=True):
+                        if img_url:
+                            st.image(img_url, use_container_width=True)
+                        else:
+                            st.markdown("<div style='height:140px;display:flex;align-items:center;justify-content:center;font-size:48px;'>📦</div>", unsafe_allow_html=True)
+
+                        st.markdown(f"**{nazev}**")
+                        st.caption(f"{gramaz} • **{cena_ks:,.0f} Kč**".replace(",", " "))
+
+                        if ks_info is not None:
+                            if ks_info > 0:
+                                st.success(f"Skladem: **{ks_info} ks**")
+                            else:
+                                st.warning("Není skladem")
+
+                        if st.button("🔍 Detail / Upravit", key=f"{key_prefix}_btn_{pid}", use_container_width=True):
+                            show_product_modal(pid, target_sklad_for_edit)
+
+# --- ZÁLOŽKY ---
 cart_badge = f" ({len(st.session_state['cart'])})" if st.session_state["cart"] else ""
 if role == "admin":
     tabs = st.tabs([
-        "📦 Správa skladů (Přidat / Odebrat)",
-        "👀 Přehled všech skladů",
-        "📖 Katalog e-shopu",
+        "📦 Správa skladů (Mřížka)",
+        "👀 Přehled všech skladů & Poptat",
+        "📖 Katalog e-shopu (Mřížka)",
         "⚙️ Nastavení a Import"
     ])
 else:
     tabs = st.tabs([
-        "📦 Můj sklad (Přidat / Odebrat)",
+        "📦 Můj sklad (Mřížka)",
         f"👀 Ostatní sklady & Poptat{cart_badge}",
         "📖 Katalog e-shopu & Poptávky"
     ])
 
 # ==============================================================================
-# ZÁLOŽKA 1: 📦 MŮJ SKLAD (PŘIDAT / ODEBRAT PRODÁNO) S OBRÁZKY
+# ZÁLOŽKA 1: 📦 MŮJ SKLAD (E-SHOPOVÁ MŘÍŽKA + RYCHLÉ ODEBRÁNÍ)
 # ==============================================================================
 with tabs[0]:
     if df_sklady.empty or df_katalog.empty:
@@ -360,191 +474,71 @@ with tabs[0]:
         else:
             active_sklad_id = my_sklad_id
 
-        # 1. RYCHLÉ PŘIDÁNÍ NOVÉHO PRODUKTU NA TENTO SKLAD
-        with st.container(border=True):
-            st.markdown("#### ➕ Přidat nové zboží na sklad")
-            prod_options = {str(r["produkt_id"]): f"{r['nazev']} – {r['varianta_gramaz']}" for _, r in df_katalog.iterrows()}
-            c_add1, c_add2, c_add3 = st.columns([3, 1, 1])
-            with c_add1:
-                sel_new_pid = st.selectbox(
-                    "Vyberte produkt (začněte psát název):",
-                    list(prod_options.keys()),
-                    format_func=lambda x: prod_options[x],
-                    index=None,
-                    placeholder="Začněte psát např. hořčice, 200 g...",
-                    key="quick_add_pid"
-                )
-            with c_add2:
-                add_ks = st.number_input("Počet ks:", min_value=1, value=1, step=1, key="quick_add_ks")
-            with c_add3:
-                st.write("")
-                st.write("")
-                if st.button("➕ Naskladnit", type="primary", use_container_width=True):
-                    if sel_new_pid:
-                        update_stock(active_sklad_id, sel_new_pid, add_ks, set_exact=False)
-                        append_row_to_sheet("Zadosti_a_Historie", [
-                            str(uuid.uuid4())[:8], datetime.now().strftime("%Y-%m-%d %H:%M"),
-                            "PRIJEM", "SCHVALENO", "", active_sklad_id, sel_new_pid, add_ks,
-                            f"Naskladněno +{add_ks} ks ({sklad_id_to_name[active_sklad_id]})"
-                        ])
-                        clear_cache()
-                        st.success(f"Přidáno {add_ks} ks!")
-                        st.rerun()
-                    else:
-                        st.warning("Vyberte produkt.")
+        st.markdown(f"#### 📦 Zboží na skladě: {sklad_id_to_name[active_sklad_id]}")
+        st.caption("Kliknutím na **🔍 Detail / Upravit** u libovolné fotky můžete kusy rychle odebrat (prodáno) nebo přidat.")
 
-            # Náhled obrázku vybraného produktu před naskladněním
-            if sel_new_pid:
-                sel_row = df_katalog[df_katalog["produkt_id"].astype(str) == sel_new_pid].iloc[0]
-                img_u = str(sel_row.get("obrazek_url", "")).strip()
-                p_c1, p_c2 = st.columns([1, 5])
-                with p_c1:
-                    if img_u:
-                        st.image(img_u, width=70)
-                    else:
-                        st.write("📦")
-                with p_c2:
-                    st.write(f"**{sel_row['nazev']}** ({sel_row['varianta_gramaz']})")
-                    st.caption(f"Kategorie: {sel_row['kategorie']} | Cena: {sel_row['cena']} Kč")
-
-        st.divider()
-
-        # 2. SEZNAM ZBOŽÍ NA TOMTO SKLADU S OBRÁZKY A RYCHLÝM ODEBRÁNÍM (PRODÁNO)
-        st.markdown(f"#### 📋 Co mám aktuálně na skladě ({sklad_id_to_name[active_sklad_id]})")
         my_zasoby = df_zasoby[(df_zasoby["sklad_id"].astype(str) == active_sklad_id) & (pd.to_numeric(df_zasoby["pocet"], errors="coerce").fillna(0) > 0)].copy()
 
         if my_zasoby.empty:
-            st.info("Na tomto skladu zatím nemáte žádné zboží. Přidejte ho nahoře.")
+            st.info("Na tomto skladu zatím nemáte žádné zboží. Přejděte do záložky **📖 Katalog e-shopu**, klikněte na produkt a naskladněte si ho.")
         else:
-            search_my = st.text_input("🔎 Rychle najít na mém skladu:", placeholder="Napište název...", key="search_my_stock")
-            katalog_map = {str(r["produkt_id"]): r for _, r in df_katalog.iterrows()}
+            search_my = st.text_input("🔎 Najít na mém skladu:", placeholder="Napište název produktu...", key="search_my_grid")
+            my_stock_map = {str(r["produkt_id"]): int(r["pocet"]) for _, r in my_zasoby.iterrows()}
+            df_my_prods = df_katalog[df_katalog["produkt_id"].astype(str).isin(my_stock_map.keys())].copy()
+
+            if search_my:
+                ql = search_my.lower()
+                df_my_prods = df_my_prods[
+                    df_my_prods["nazev"].astype(str).str.lower().str.contains(ql) |
+                    df_my_prods["varianta_gramaz"].astype(str).str.lower().str.contains(ql)
+                ]
+
             celkem_hodnota = 0.0
+            for _, pr in df_my_prods.iterrows():
+                c_ks = float(pr["cena"]) if str(pr["cena"]).replace(".", "", 1).isdigit() else 0.0
+                celkem_hodnota += c_ks * my_stock_map.get(str(pr["produkt_id"]), 0)
 
-            for _, zrow in my_zasoby.iterrows():
-                pid = str(zrow["produkt_id"])
-                pocet = int(zrow["pocet"])
-                prod = katalog_map.get(pid)
-                if prod is None:
-                    continue
-
-                nazev = str(prod["nazev"])
-                gramaz = str(prod["varianta_gramaz"])
-                img_url = str(prod.get("obrazek_url", "")).strip()
-                cena_ks = float(prod["cena"]) if str(prod["cena"]).replace(".", "", 1).isdigit() else 0.0
-
-                if search_my and search_my.lower() not in nazev.lower() and search_my.lower() not in gramaz.lower():
-                    continue
-
-                celkem_hodnota += pocet * cena_ks
-
-                with st.container(border=True):
-                    c_img, c1, c2, c3, c4 = st.columns([0.8, 2.7, 1.3, 1.1, 2.1])
-                    with c_img:
-                        if img_url:
-                            st.image(img_url, width=65)
-                        else:
-                            st.write("📦")
-                    with c1:
-                        st.markdown(f"**{nazev}** ({gramaz})")
-                        st.caption(f"Cena: {cena_ks:,.0f} Kč/ks".replace(",", " "))
-                    with c2:
-                        st.markdown(f"Skladem:\n**{pocet} ks**")
-                    with c3:
-                        delta_ks = st.number_input("Kusů", min_value=1, max_value=999, value=1, step=1, key=f"d_{pid}", label_visibility="collapsed")
-                    with c4:
-                        b1, b2 = st.columns(2)
-                        with b1:
-                            if st.button("➖ Odebrat", key=f"sub_{pid}", use_container_width=True, help="Odečíst prodané nebo vydané kusy"):
-                                odebrat = min(pocet, delta_ks)
-                                update_stock(active_sklad_id, pid, -odebrat, set_exact=False)
-                                append_row_to_sheet("Zadosti_a_Historie", [
-                                    str(uuid.uuid4())[:8], datetime.now().strftime("%Y-%m-%d %H:%M"),
-                                    "VYDEJ", "SCHVALENO", active_sklad_id, "", pid, odebrat,
-                                    f"Odebráno/prodáno -{odebrat} ks ({sklad_id_to_name[active_sklad_id]})"
-                                ])
-                                clear_cache()
-                                st.rerun()
-                        with b2:
-                            if st.button("➕ Přidat", key=f"plus_{pid}", use_container_width=True, help="Přidat další kusy"):
-                                update_stock(active_sklad_id, pid, delta_ks, set_exact=False)
-                                append_row_to_sheet("Zadosti_a_Historie", [
-                                    str(uuid.uuid4())[:8], datetime.now().strftime("%Y-%m-%d %H:%M"),
-                                    "PRIJEM", "SCHVALENO", "", active_sklad_id, pid, delta_ks,
-                                    f"Přidáno +{delta_ks} ks ({sklad_id_to_name[active_sklad_id]})"
-                                ])
-                                clear_cache()
-                                st.rerun()
-
-            st.metric("💰 Celková hodnota mého skladu", f"{celkem_hodnota:,.0f} Kč".replace(",", " "))
+            st.metric("💰 Celková hodnota zboží na mém skladu", f"{celkem_hodnota:,.0f} Kč".replace(",", " "))
+            render_product_grid(df_my_prods, my_stock_map, active_sklad_id, key_prefix="my_grid", cols_count=4)
 
 # ==============================================================================
-# ZÁLOŽKA 2: 👀 OSTATNÍ SKLADY & POPTAT (S OBRÁZKY)
+# ZÁLOŽKA 2: 👀 OSTATNÍ SKLADY & POPTAT OD KOLEGY
 # ==============================================================================
 with tabs[1]:
-    st.subheader("👀 Co mají na skladě ostatní")
-    st.caption("Zde vidíte zásoby ostatních správců (pouze pro prohlížení) a můžete jim poslat poptávku na e-mail.")
-
-    zasoby_all = df_zasoby[pd.to_numeric(df_zasoby["pocet"], errors="coerce").fillna(0) > 0].copy()
-    if zasoby_all.empty:
-        st.info("Na žádném skladu zatím není žádné zboží.")
-    else:
-        search_other = st.text_input("🔎 Hledat zboží u kolegů:", placeholder="Napište název produktu, např. hořčice...", key="search_other_stocks")
-        katalog_map = {str(r["produkt_id"]): r for _, r in df_katalog.iterrows()}
-        
-        rows_other = []
-        for pid in zasoby_all["produkt_id"].astype(str).unique():
-            prod = katalog_map.get(pid)
-            if prod is None:
-                continue
-            nazev = str(prod["nazev"])
-            gramaz = str(prod["varianta_gramaz"])
-            img_url = str(prod.get("obrazek_url", "")).strip()
-            if search_other and search_other.lower() not in nazev.lower() and search_other.lower() not in gramaz.lower():
-                continue
-
-            p_z = zasoby_all[zasoby_all["produkt_id"].astype(str) == pid]
-            row_d = {"Obrázek": img_url, "Produkt": nazev, "Gramáž": gramaz}
-            for sid, sname in sklad_id_to_name.items():
-                s_r = p_z[p_z["sklad_id"].astype(str) == sid]
-                row_d[sname] = int(pd.to_numeric(s_r["pocet"], errors="coerce").fillna(0).sum())
-            rows_other.append(row_d)
-
-        if rows_other:
-            st.dataframe(
-                pd.DataFrame(rows_other),
-                use_container_width=True,
-                hide_index=True,
-                column_config={
-                    "Obrázek": st.column_config.ImageColumn("Foto", width="small")
-                }
-            )
-
-    st.divider()
-    st.subheader("🛒 Poptat zboží od kolegy (pošle se mu e-mail)")
-    
+    st.subheader("👀 Co mají na skladě kolegové")
     other_sklady = {sid: sname for sid, sname in sklad_id_to_name.items() if sid != my_sklad_id}
+
     if not other_sklady:
-        st.info("Zatím nejsou založeny žádné další sklady, od kterých by šlo poptávat.")
+        st.info("Zatím nejsou založeny žádné další sklady.")
     else:
-        odkud_id = st.selectbox("1. Od koho chcete zboží poptat:", list(other_sklady.keys()), format_func=lambda x: other_sklady[x], key="req_odkud")
-        cilovy_email = sklad_id_to_email.get(odkud_id, "")
-        cilovy_spravce = sklad_id_to_spravce.get(odkud_id, "")
+        sel_other_sklad = st.selectbox(
+            "Vyberte sklad kolegy, na který se chcete podívat:",
+            list(other_sklady.keys()),
+            format_func=lambda x: other_sklady[x],
+            key="view_other_sklad_sel"
+        )
+        cilovy_email = sklad_id_to_email.get(sel_other_sklad, "")
+        cilovy_spravce = sklad_id_to_spravce.get(sel_other_sklad, "")
 
-        sklad_z = df_zasoby[(df_zasoby["sklad_id"].astype(str) == odkud_id) & (pd.to_numeric(df_zasoby["pocet"], errors="coerce").fillna(0) > 0)]
-        dostupne_pids = set(sklad_z["produkt_id"].astype(str).tolist())
-        prod_map_f = {}
-        for _, r in df_katalog.iterrows():
-            pid = str(r["produkt_id"])
-            if pid in dostupne_pids:
-                ks = int(sklad_z[sklad_z["produkt_id"].astype(str) == pid]["pocet"].iloc[0])
-                prod_map_f[pid] = f"{r['nazev']} – {r['varianta_gramaz']} (má skladem: {ks} ks)"
-
-        if not prod_map_f:
-            st.info("Tento sklad nemá momentálně nic skladem.")
+        other_zasoby = df_zasoby[(df_zasoby["sklad_id"].astype(str) == sel_other_sklad) & (pd.to_numeric(df_zasoby["pocet"], errors="coerce").fillna(0) > 0)].copy()
+        if other_zasoby.empty:
+            st.info(f"Na skladu **{other_sklady[sel_other_sklad]}** momentálně nic není.")
         else:
+            other_stock_map = {str(r["produkt_id"]): int(r["pocet"]) for _, r in other_zasoby.iterrows()}
+            df_other_prods = df_katalog[df_katalog["produkt_id"].astype(str).isin(other_stock_map.keys())].copy()
+
+            # Zobrazení mřížky kolegy (bez práva úprav cizího skladu -> target_sklad_for_edit=None)
+            render_product_grid(df_other_prods, other_stock_map, target_sklad_for_edit=None, key_prefix="other_grid", cols_count=4)
+
+            st.divider()
+            st.subheader(f"🛒 Poptat zboží od: {cilovy_spravce}")
+            prod_map_f = {
+                str(r["produkt_id"]): f"{r['nazev']} – {r['varianta_gramaz']} (má skladem: {other_stock_map[str(r['produkt_id'])]} ks)"
+                for _, r in df_other_prods.iterrows()
+            }
             c_p1, c_p2, c_p3 = st.columns([3, 1, 1])
             with c_p1:
-                sel_cart_pid = st.selectbox("2. Vyberte produkt:", list(prod_map_f.keys()), format_func=lambda x: prod_map_f[x], index=None, placeholder="Začněte psát název...")
+                sel_cart_pid = st.selectbox("Vyberte produkt:", list(prod_map_f.keys()), format_func=lambda x: prod_map_f[x], index=None, placeholder="Začněte psát název...")
             with c_p2:
                 cart_ks = st.number_input("Kusů:", min_value=1, value=1, step=1, key="cart_ks_input")
             with c_p3:
@@ -555,49 +549,50 @@ with tabs[1]:
                         st.session_state["cart"].append({"produkt_id": sel_cart_pid, "nazev": prod_id_to_name[sel_cart_pid], "pocet": cart_ks})
                         st.rerun()
 
-        if st.session_state["cart"]:
-            st.write("**Vybrané položky k poptání:**")
-            for idx, item in enumerate(st.session_state["cart"]):
-                cc1, cc2 = st.columns([4, 1])
-                with cc1:
-                    st.write(f"• **{item['nazev']}** — **{item['pocet']} ks**")
-                with cc2:
-                    if st.button("🗑️ Odebrat", key=f"rm_c_{idx}"):
-                        st.session_state["cart"].pop(idx)
-                        st.rerun()
+            if st.session_state["cart"]:
+                st.write("**Vybrané položky k poptání:**")
+                for idx, item in enumerate(st.session_state["cart"]):
+                    cc1, cc2 = st.columns([4, 1])
+                    with cc1:
+                        st.write(f"• **{item['nazev']}** — **{item['pocet']} ks**")
+                    with cc2:
+                        if st.button("🗑️ Odebrat", key=f"rm_c_{idx}"):
+                            st.session_state["cart"].pop(idx)
+                            st.rerun()
 
-            poznamka = st.text_input("Zpráva pro kolegu (volitelné):", placeholder="Např. Vyzvednu si to zítra odpoledne.")
-            if st.button(f"📨 Odeslat poptávku správci ({cilovy_spravce})", type="primary"):
-                odkud_pro_zaznam = my_sklad_id or ""
-                kdo_zada = sklad_id_to_name.get(my_sklad_id, "Administrátor")
-                now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+                poznamka = st.text_input("Zpráva pro kolegu (volitelné):", placeholder="Např. Vyzvednu si to zítra odpoledne.")
+                if st.button(f"📨 Odeslat poptávku správci ({cilovy_spravce})", type="primary"):
+                    odkud_pro_zaznam = my_sklad_id or ""
+                    kdo_zada = sklad_id_to_name.get(my_sklad_id, "Administrátor")
+                    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
 
-                rows_ins = []
-                email_lines = [f"Ahoj {cilovy_spravce},\n", f"{kdo_zada} má zájem o následující zboží z tvého skladu:\n"]
-                for item in st.session_state["cart"]:
-                    rows_ins.append([
-                        str(uuid.uuid4())[:8], now_str, "ZADOST", "CEKA", odkud_id, odkud_pro_zaznam,
-                        item["produkt_id"], item["pocet"], f"Zájemce: {kdo_zada} | {poznamka}"
-                    ])
-                    email_lines.append(f"• {item['nazev']} — {item['pocet']} ks")
+                    rows_ins = []
+                    email_lines = [f"Ahoj {cilovy_spravce},\n", f"{kdo_zada} má zájem o následující zboží z tvého skladu:\n"]
+                    for item in st.session_state["cart"]:
+                        rows_ins.append([
+                            str(uuid.uuid4())[:8], now_str, "ZADOST", "CEKA", sel_other_sklad, odkud_pro_zaznam,
+                            item["produkt_id"], item["pocet"], f"Zájemce: {kdo_zada} | {poznamka}"
+                        ])
+                        email_lines.append(f"• {item['nazev']} — {item['pocet']} ks")
 
-                if poznamka.strip():
-                    email_lines.append(f"\nZpráva: {poznamka.strip()}")
+                    if poznamka.strip():
+                        email_lines.append(f"\nZpráva: {poznamka.strip()}")
 
-                append_rows_to_sheet("Zadosti_a_Historie", rows_ins)
-                sent = send_email_to_recipient(cilovy_email, f"📦 Poptávka zboží od: {kdo_zada}", "\n".join(email_lines))
-                st.session_state["cart"] = []
-                clear_cache()
-                if sent:
-                    st.success(f"✅ Poptávka odeslána na e-mail ({cilovy_email})!")
-                else:
-                    st.success("✅ Poptávka uložena do systému!")
-                st.rerun()
+                    append_rows_to_sheet("Zadosti_a_Historie", rows_ins)
+                    sent = send_email_to_recipient(cilovy_email, f"📦 Poptávka zboží od: {kdo_zada}", "\n".join(email_lines))
+                    st.session_state["cart"] = []
+                    clear_cache()
+                    if sent:
+                        st.success(f"✅ Poptávka odeslána na e-mail ({cilovy_email})!")
+                    else:
+                        st.success("✅ Poptávka uložena do systému!")
+                    st.rerun()
 
 # ==============================================================================
-# ZÁLOŽKA 3: 📖 KATALOG E-SHOPU S OBRÁZKY & POTVRZENÍ POPTÁVEK
+# ZÁLOŽKA 3: 📖 KATALOG E-SHOPU (E-SHOPOVÁ MŘÍŽKA) & POTVRZENÍ POPTÁVEK
 # ==============================================================================
 with tabs[2]:
+    # Příchozí poptávky pro můj sklad
     if not df_historie.empty:
         ceka_df = df_historie[df_historie["stav"] == "CEKA"]
         if role == "manager" and my_sklad_id:
@@ -638,21 +633,37 @@ with tabs[2]:
                             st.rerun()
             st.divider()
 
-    st.subheader("📖 Katalog e-shopu Nový Dvůr (sortiment k objednání)")
-    kat_q = st.text_input("🔎 Hledat v katalogu e-shopu:", placeholder="Název nebo gramáž...", key="kat_q_simple")
+    st.subheader("📖 Katalog e-shopu Nový Dvůr")
+    st.caption("Kliknutím na **🔍 Detail / Upravit** si zobrazíte informace o produktu a můžete si ho rovnou naskladnit na svůj sklad.")
+
+    ck1, ck2 = st.columns([2, 1])
+    with ck1:
+        kat_q = st.text_input("🔎 Hledat produkt:", placeholder="Název nebo gramáž...", key="kat_q_grid")
+    with ck2:
+        kat_list = ["Všechny kategorie"] + sorted(df_katalog["kategorie"].dropna().unique().tolist())
+        kat_sel = st.selectbox("Kategorie:", kat_list, key="kat_cat_grid")
+
     df_k_show = df_katalog.copy()
     if kat_q:
-        df_k_show = df_k_show[df_k_show["nazev"].astype(str).str.lower().str.contains(kat_q.lower())]
-    st.dataframe(
-        df_k_show[["obrazek_url", "nazev", "varianta_gramaz", "kategorie", "cena", "url_zdroj"]].rename(columns={
-            "obrazek_url": "Foto", "nazev": "Produkt", "varianta_gramaz": "Gramáž", "kategorie": "Kategorie", "cena": "Cena (Kč)", "url_zdroj": "Odkaz"
-        }),
-        use_container_width=True, hide_index=True,
-        column_config={
-            "Foto": st.column_config.ImageColumn("Foto", width="small"),
-            "Odkaz": st.column_config.LinkColumn("E-shop")
-        }
-    )
+        ql = kat_q.lower()
+        df_k_show = df_k_show[
+            df_k_show["nazev"].astype(str).str.lower().str.contains(ql) |
+            df_k_show["varianta_gramaz"].astype(str).str.lower().str.contains(ql)
+        ]
+    if kat_sel != "Všechny kategorie":
+        df_k_show = df_k_show[df_k_show["kategorie"] == kat_sel]
+
+    # Určení cílového skladu pro naskladnění z katalogu
+    target_for_kat = my_sklad_id if role == "manager" else (list(sklad_id_to_name.keys())[0] if sklad_id_to_name else None)
+    
+    # Mapa mého skladu pro zobrazení štítku u karet v katalogu
+    my_badge_map = {}
+    if target_for_kat:
+        z_sub = df_zasoby[df_zasoby["sklad_id"].astype(str) == target_for_kat]
+        my_badge_map = {str(r["produkt_id"]): int(r["pocet"]) for _, r in z_sub.iterrows() if int(r["pocet"]) > 0}
+
+    st.write(f"Zobrazeno produktů: **{len(df_k_show)}**")
+    render_product_grid(df_k_show, my_badge_map, target_for_kat, key_prefix="kat_grid", cols_count=4)
 
 # ==============================================================================
 # ZÁLOŽKA 4 (POUZE ADMIN): ⚙️ NASTAVENÍ SKLADŮ A IMPORT Z E-SHOPU
