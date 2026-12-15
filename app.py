@@ -4,7 +4,7 @@ from google.oauth2.service_account import Credentials
 import pandas as pd
 import requests
 from bs4 import BeautifulSoup
-import xml.etree.ElementTree as ET
+from urllib.parse import urljoin
 import re
 import uuid
 from datetime import datetime
@@ -97,54 +97,95 @@ def update_stock(sklad_id, produkt_id, delta_pocet, set_exact=False):
     else:
         ws.append_row([str(sklad_id), str(produkt_id), new_qty])
 
-# --- SCRAPER PRO OBCHOD.NOVYDVUR.CZ ---
-def scrape_novydvur_sitemap(sitemap_url="https://obchod.novydvur.cz/sitemap.xml"):
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-    resp = requests.get(sitemap_url, headers=headers, timeout=15)
-    resp.raise_for_status()
+# --- CHYTRÝ SCRAPER PRO OBCHOD.NOVYDVUR.CZ (Z HLAVNÍ STRÁNKY / KATEGORIÍ) ---
+def scrape_novydvur_eshop(start_url="https://obchod.novydvur.cz/"):
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Accept-Language": "cs-CZ,cs;q=0.9"
+    })
     
-    root = ET.fromstring(resp.content)
-    ns = {"ns": "http://www.sitemaps.org/schemas/sitemap/0.9"}
-    urls = [loc.text for loc in root.findall(".//ns:loc", ns) if loc.text]
-    if not urls:
-        urls = [loc.text for loc in root.findall(".//loc") if loc.text]
+    base_url = "https://obchod.novydvur.cz/"
+    status_text = st.empty()
+    progress_bar = st.progress(0)
+    
+    status_text.text("Načítám seznam kategorií z e-shopu...")
+    resp = session.get(start_url, timeout=15)
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.text, "html.parser")
+    
+    # Získání odkazů na kategorie z hlavního menu nebo použití zadané URL
+    category_urls = set()
+    if start_url.rstrip("/") != base_url.rstrip("/"):
+        category_urls.add(start_url)
+    else:
+        known_cats = [
+            "potraviny/", "horcice/", "sladke-pomazanky-a-kremy/", "speciality/",
+            "cokolady/", "vceli-produkty/", "kava-a-cikorka/", "dzemy-a-rosoly/",
+            "snidane/", "susenky/", "potravinove-doplnky-a-vitaminy/",
+            "prirodni-kosmetika/", "knihy/", "darkove-balicky/"
+        ]
+        for c in known_cats:
+            category_urls.add(urljoin(base_url, c))
+        for a in soup.select("nav a, .menu-helper a, #navigation a"):
+            href = a.get("href", "")
+            if href.startswith("/") and len(href) > 2:
+                full = urljoin(base_url, href)
+                if not any(x in full for x in ["/kontakty", "/o-nas", "/aktuality", "/recepty", "/kosik", "/prihlaseni", "/registrace", "/obchodni-podminky", "/podminky-ochrany", "/certifikaty", "/b2b"]):
+                    category_urls.add(full)
 
-    # Filtrace na pravděpodobné produktové URL (vyloučení systémových stránek)
-    exclude_keywords = ["/kontakty", "/o-nas", "/aktuality", "/recepty", "/obchodni-podminky", "/podminky-ochrany", "/certifikaty", "/b2b", "/kosik", "/registrace", "/prihlaseni"]
-    product_urls = []
-    for u in urls:
-        if u.rstrip("/") == "https://obchod.novydvur.cz":
-            continue
-        if any(kw in u.lower() for kw in exclude_keywords):
-            continue
-        product_urls.append(u)
+    # Projití kategorií (včetně stránkování) a sběr odkazů na konkrétní produkty
+    product_urls = set()
+    cat_list = sorted(list(category_urls))
+    for idx, cat_url in enumerate(cat_list):
+        status_text.text(f"Procházím kategorii ({idx+1}/{len(cat_list)}): {cat_url}")
+        page_url = cat_url
+        visited_pages = set()
+        while page_url and page_url not in visited_pages:
+            visited_pages.add(page_url)
+            try:
+                r = session.get(page_url, timeout=10)
+                if r.status_code != 200:
+                    break
+                c_soup = BeautifulSoup(r.text, "html.parser")
+                # Shoptet produktové karty
+                for p_link in c_soup.select(".product .name, .p-in a.name, [data-testid='productCardName'], .products-block .p a.image"):
+                    href = p_link.get("href")
+                    if href:
+                        product_urls.add(urljoin(base_url, href))
+                # Další stránka v kategorii
+                next_btn = c_soup.select_one("a.next.pagination-link, .pagination a.next, link[rel='next']")
+                if next_btn and next_btn.get("href"):
+                    page_url = urljoin(base_url, next_btn["href"])
+                else:
+                    page_url = None
+            except Exception:
+                break
+
+    prod_list = sorted(list(product_urls))
+    total = len(prod_list)
+    if total == 0:
+        status_text.empty()
+        progress_bar.empty()
+        return []
 
     extracted_items = []
-    progress_bar = st.progress(0)
-    status_text = st.empty()
-    total = len(product_urls)
-
-    for i, url in enumerate(product_urls):
-        status_text.text(f"Kontroluji stránku {i+1} z {total}: {url}")
+    for i, url in enumerate(prod_list):
+        status_text.text(f"Stahuji produkt {i+1} z {total}...")
         progress_bar.progress((i + 1) / total)
         try:
-            r = requests.get(url, headers=headers, timeout=10)
+            r = session.get(url, timeout=10)
             if r.status_code != 200:
                 continue
-            soup = BeautifulSoup(r.text, "html.parser")
-            
-            # Ověření, že jde o detail produktu (Shoptet má obvykle h1 a cenu produktu)
-            price_meta = soup.find("meta", {"property": "product:price:amount"}) or soup.find("meta", {"property": "og:price:amount"})
-            price_el = soup.select_one(".price-final-holder") or soup.select_one("[data-testid='productCardPrice']")
-            
-            if not price_meta and not price_el:
-                continue  # Pravděpodobně jde o kategorii nebo článek
+            p_soup = BeautifulSoup(r.text, "html.parser")
 
-            title_el = soup.find("h1")
+            title_el = p_soup.find("h1")
             nazev = title_el.get_text(strip=True) if title_el else "Neznámý produkt"
 
             # Cena
             cena = 0.0
+            price_meta = p_soup.find("meta", {"property": "product:price:amount"}) or p_soup.find("meta", {"property": "og:price:amount"})
+            price_el = p_soup.select_one(".price-final-holder") or p_soup.select_one("[data-testid='productCardPrice']")
             if price_meta and price_meta.get("content"):
                 try:
                     cena = float(price_meta["content"].replace(",", "."))
@@ -159,20 +200,20 @@ def scrape_novydvur_sitemap(sitemap_url="https://obchod.novydvur.cz/sitemap.xml"
                         pass
 
             # Kód produktu
-            code_el = soup.select_one("[data-testid='productCode']") or soup.select_one(".p-code span")
+            code_el = p_soup.select_one("[data-testid='productCode']") or p_soup.select_one(".p-code span")
             kod_produktu = code_el.get_text(strip=True) if code_el else ""
 
             # Obrázek
-            img_meta = soup.find("meta", {"property": "og:image"})
+            img_meta = p_soup.find("meta", {"property": "og:image"})
             obrazek_url = img_meta["content"] if img_meta and img_meta.get("content") else ""
 
-            # Kategorie (z drobečkové navigace)
-            breadcrumbs = [a.get_text(strip=True) for a in soup.select(".breadcrumbs a, .breadcrumb a") if a.get_text(strip=True)]
+            # Kategorie
+            breadcrumbs = [a.get_text(strip=True) for a in p_soup.select(".breadcrumbs a, .breadcrumb a") if a.get_text(strip=True)]
             kategorie = breadcrumbs[-1] if len(breadcrumbs) > 1 else (breadcrumbs[0] if breadcrumbs else "Ostatní")
 
-            # Hledání variant / gramáží v select boxu nebo v názvu
+            # Varianty / gramáže
             variants = []
-            select_options = soup.select("select.variant-select option, select[name*='parameter'] option")
+            select_options = p_soup.select("select.variant-select option, select[name*='parameter'] option")
             for opt in select_options:
                 opt_text = opt.get_text(strip=True)
                 if opt_text and "vyberte" not in opt_text.lower() and "zvolte" not in opt_text.lower():
@@ -190,7 +231,6 @@ def scrape_novydvur_sitemap(sitemap_url="https://obchod.novydvur.cz/sitemap.xml"
                         "url_zdroj": url
                     })
             else:
-                # Extrakce gramáže z názvu (např. 200 g, 100 ml, 0,5 l)
                 gramaz_match = re.search(r"(\d+(?:[,\.]\d+)?\s*(?:g|kg|ml|l|ks))\b", nazev, re.IGNORECASE)
                 varianta_gramaz = gramaz_match.group(1) if gramaz_match else "Standard"
                 extracted_items.append({
@@ -202,7 +242,7 @@ def scrape_novydvur_sitemap(sitemap_url="https://obchod.novydvur.cz/sitemap.xml"
                     "obrazek_url": obrazek_url,
                     "url_zdroj": url
                 })
-            time.sleep(0.1)
+            time.sleep(0.05)
         except Exception:
             continue
 
@@ -244,20 +284,17 @@ with col_h2:
         st.session_state["role"] = None
         st.rerun()
 
-# Načtení dat
 data = load_all_data()
 df_sklady = data["Sklady"]
 df_katalog = data["Katalog"]
 df_zasoby = data["Zasoby"]
 df_historie = data["Zadosti_a_Historie"]
 
-# Upozornění pro admina na čekající žádosti
 if role == "admin" and not df_historie.empty:
     ceka_count = len(df_historie[df_historie["stav"] == "CEKA"])
     if ceka_count > 0:
         st.warning(f"🔔 Máte **{ceka_count}** nevyřízených žádostí o přesun zboží! Vyřídíte je v záložce **Žádosti a historie**.")
 
-# --- ZÁLOŽKY PODLE ROLE ---
 if role == "admin":
     tabs = st.tabs([
         "🔍 Přehled skladu a katalog",
@@ -273,7 +310,7 @@ else:
     ])
 
 # ==============================================================================
-# ZÁLOŽKA 1: PŘEHLED SKLADU A KATALOGU (PRO OBĚ ROLE)
+# ZÁLOŽKA 1: PŘEHLED SKLADU A KATALOGU
 # ==============================================================================
 with tabs[0]:
     st.subheader("Vyhledávání a dostupnost produktů")
@@ -294,7 +331,6 @@ with tabs[0]:
                     sklad_options[str(r["sklad_id"])] = r["nazev"]
             sel_sklad = st.selectbox("Zobrazit stav pro sklad", list(sklad_options.keys()), format_func=lambda x: sklad_options[x])
 
-        # Filtrování katalogu
         filtered = df_katalog.copy()
         if search_q:
             q_low = search_q.lower()
@@ -306,7 +342,6 @@ with tabs[0]:
         if sel_kat != "Všechny kategorie":
             filtered = filtered[filtered["kategorie"] == sel_kat]
 
-        # Výpočet zásob
         celkova_hodnota_skladu = 0.0
         st.write(f"Nalezeno položek: **{len(filtered)}**")
         st.divider()
@@ -316,7 +351,6 @@ with tabs[0]:
             cena_ks = float(prod["cena"]) if str(prod["cena"]).replace(".", "", 1).isdigit() else 0.0
             min_lim = int(prod["min_limit"]) if str(prod["min_limit"]).isdigit() else 0
 
-            # Zjištění počtu kusů
             prod_zasoby = df_zasoby[df_zasoby["produkt_id"].astype(str) == pid]
             if sel_sklad == "ALL":
                 pocet = int(pd.to_numeric(prod_zasoby["pocet"], errors="coerce").fillna(0).sum())
@@ -334,7 +368,6 @@ with tabs[0]:
             hodnota_polozky = pocet * cena_ks
             celkova_hodnota_skladu += hodnota_polozky
 
-            # Vykreslení karty produktu
             c_img, c_info, c_qty, c_price = st.columns([1, 3, 2, 2])
             with c_img:
                 if prod["obrazek_url"]:
@@ -360,10 +393,9 @@ with tabs[0]:
         st.metric("💰 Celková finanční hodnota zobrazených zásob", f"{celkova_hodnota_skladu:,.0f} Kč".replace(",", " "))
 
 # ==============================================================================
-# PRO ADMINISTRÁTORA: ZÁLOŽKA 2 (NASKLADNĚNÍ), ZÁLOŽKA 3 (ŽÁDOSTI), ZÁLOŽKA 4 (NASTAVENÍ)
+# PRO ADMINISTRÁTORA
 # ==============================================================================
 if role == "admin":
-    # --- ZÁLOŽKA 2: RYCHLÉ NASKLADNĚNÍ ---
     with tabs[1]:
         st.subheader("📥 Rychlé naskladnění a úprava množství")
         if df_sklady.empty or df_katalog.empty:
@@ -383,12 +415,11 @@ if role == "admin":
                     kat_nasklad["kod_produktu"].astype(str).str.lower().str.contains(ql)
                 ]
 
-            st.write("3. Zadejte počet kusů k přidání (nebo nastavení) a uložte:")
+            st.write("3. Zadejte počet kusů k přidání a uložte:")
             for _, prod in kat_nasklad.head(30).iterrows():
                 pid = str(prod["produkt_id"])
                 cena_ks = float(prod["cena"]) if str(prod["cena"]).replace(".", "", 1).isdigit() else 0.0
                 
-                # Aktuální stav na vybraném skladu
                 cur_z = df_zasoby[(df_zasoby["sklad_id"].astype(str) == target_sklad) & (df_zasoby["produkt_id"].astype(str) == pid)]
                 cur_pocet = int(cur_z["pocet"].iloc[0]) if not cur_z.empty else 0
 
@@ -421,7 +452,6 @@ if role == "admin":
                             st.rerun()
                 st.divider()
 
-    # --- ZÁLOŽKA 3: ŽÁDOSTI A HISTORIE ---
     with tabs[2]:
         st.subheader("🔄 Žádosti o přesun ke schválení")
         sklad_map = {str(r["sklad_id"]): r["nazev"] for _, r in df_sklady.iterrows()}
@@ -452,7 +482,6 @@ if role == "admin":
                             if st.button("✅ Schválit přesun", key=f"app_{zid}", type="primary"):
                                 update_stock(row["odkud_sklad_id"], row["produkt_id"], -pocet, set_exact=False)
                                 update_stock(row["kam_sklad_id"], row["produkt_id"], pocet, set_exact=False)
-                                # Aktualizace stavu v Google Tabulce
                                 sh = get_spreadsheet()
                                 ws_h = sh.worksheet("Zadosti_a_Historie")
                                 cell = ws_h.find(zid)
@@ -475,7 +504,6 @@ if role == "admin":
             st.subheader("📜 Historie všech pohybů")
             st.dataframe(df_historie.iloc[::-1], use_container_width=True)
 
-    # --- ZÁLOŽKA 4: SPRÁVA SKLADŮ A IMPORT Z WEBU ---
     with tabs[3]:
         col_s1, col_s2 = st.columns(2)
         
@@ -500,11 +528,11 @@ if role == "admin":
 
         with col_s2:
             st.subheader("🌐 Hromadný import z e-shopu Nový Dvůr")
-            st.write("Stáhne všechny produkty včetně gramáží, cen a fotek přímo ze sitemapy.")
-            sitemap_input = st.text_input("URL sitemapy", value="https://obchod.novydvur.cz/sitemap.xml")
+            st.write("Stáhne všechny produkty včetně gramáží, cen a fotek přímo z kategorií e-shopu.")
+            shop_input = st.text_input("URL e-shopu nebo konkrétní kategorie", value="https://obchod.novydvur.cz/")
             if st.button("🚀 Spustit hromadný import produktů", type="primary"):
-                with st.spinner("Stahuji produkty z webu (může to trvat 1–2 minuty)..."):
-                    items = scrape_novydvur_sitemap(sitemap_input)
+                with st.spinner("Procházím kategorie a stahuji produkty (1–2 minuty)..."):
+                    items = scrape_novydvur_eshop(shop_input)
                     if items:
                         sh = get_spreadsheet()
                         ws_kat = sh.worksheet("Katalog")
@@ -523,7 +551,7 @@ if role == "admin":
                                     item["varianta_gramaz"],
                                     item["kategorie"],
                                     item["cena"],
-                                    5,  # výchozí min_limit
+                                    5,
                                     item["obrazek_url"],
                                     item["url_zdroj"]
                                 ])
@@ -535,10 +563,10 @@ if role == "admin":
                         st.success(f"Hotovo! Naimportováno **{len(rows_to_add)}** nových položek/variant.")
                         st.rerun()
                     else:
-                        st.error("Nepodařilo se načíst žádné produkty. Zkontrolujte URL sitemapy.")
+                        st.error("Nepodařilo se načíst žádné produkty. Zkontrolujte zadanou URL.")
 
 # ==============================================================================
-# PRO BĚŽNÉHO UŽIVATELE: ŽÁDOST O PŘESUN A PŘEHLED ŽÁDOSTÍ
+# PRO BĚŽNÉHO UŽIVATELE
 # ==============================================================================
 if role == "user":
     with tabs[1]:
