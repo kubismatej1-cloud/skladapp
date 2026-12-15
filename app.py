@@ -280,7 +280,6 @@ if st.session_state["role"] is None:
             st.session_state["my_sklad_id"] = None
             st.rerun()
         else:
-            # Kontrola osobního hesla konkrétního správce v tabulce Sklady
             matched_sklad = None
             for _, r in df_sklady.iterrows():
                 row_pwd = str(r.get("heslo", "")).strip()
@@ -345,13 +344,12 @@ else:
     ])
 
 # ==============================================================================
-# ZÁLOŽKA 1: 📦 MŮJ SKLAD (PŘIDAT / ODEBRAT PRODÁNO) - ČISTÝ A JEDNODUCHÝ DESIGN
+# ZÁLOŽKA 1: 📦 MŮJ SKLAD (PŘIDAT / ODEBRAT PRODÁNO) S OBRÁZKY
 # ==============================================================================
 with tabs[0]:
     if df_sklady.empty or df_katalog.empty:
         st.info("Zatím nejsou založené žádné sklady nebo produkty.")
     else:
-        # Admin si může vybrat kterýkoli sklad, běžný správce vidí a upravuje JEN SVŮJ
         if role == "admin":
             active_sklad_id = st.selectbox(
                 "Vyberte sklad ke správě:",
@@ -395,9 +393,23 @@ with tabs[0]:
                     else:
                         st.warning("Vyberte produkt.")
 
+            # Náhled obrázku vybraného produktu před naskladněním
+            if sel_new_pid:
+                sel_row = df_katalog[df_katalog["produkt_id"].astype(str) == sel_new_pid].iloc[0]
+                img_u = str(sel_row.get("obrazek_url", "")).strip()
+                p_c1, p_c2 = st.columns([1, 5])
+                with p_c1:
+                    if img_u:
+                        st.image(img_u, width=70)
+                    else:
+                        st.write("📦")
+                with p_c2:
+                    st.write(f"**{sel_row['nazev']}** ({sel_row['varianta_gramaz']})")
+                    st.caption(f"Kategorie: {sel_row['kategorie']} | Cena: {sel_row['cena']} Kč")
+
         st.divider()
 
-        # 2. SEZNAM ZBOŽÍ NA TOMTO SKLADU S RYCHLÝM ODEBRÁNÍM (PRODÁNO)
+        # 2. SEZNAM ZBOŽÍ NA TOMTO SKLADU S OBRÁZKY A RYCHLÝM ODEBRÁNÍM (PRODÁNO)
         st.markdown(f"#### 📋 Co mám aktuálně na skladě ({sklad_id_to_name[active_sklad_id]})")
         my_zasoby = df_zasoby[(df_zasoby["sklad_id"].astype(str) == active_sklad_id) & (pd.to_numeric(df_zasoby["pocet"], errors="coerce").fillna(0) > 0)].copy()
 
@@ -417,6 +429,7 @@ with tabs[0]:
 
                 nazev = str(prod["nazev"])
                 gramaz = str(prod["varianta_gramaz"])
+                img_url = str(prod.get("obrazek_url", "")).strip()
                 cena_ks = float(prod["cena"]) if str(prod["cena"]).replace(".", "", 1).isdigit() else 0.0
 
                 if search_my and search_my.lower() not in nazev.lower() and search_my.lower() not in gramaz.lower():
@@ -425,12 +438,17 @@ with tabs[0]:
                 celkem_hodnota += pocet * cena_ks
 
                 with st.container(border=True):
-                    c1, c2, c3, c4 = st.columns([3, 1.5, 1.2, 2.3])
+                    c_img, c1, c2, c3, c4 = st.columns([0.8, 2.7, 1.3, 1.1, 2.1])
+                    with c_img:
+                        if img_url:
+                            st.image(img_url, width=65)
+                        else:
+                            st.write("📦")
                     with c1:
                         st.markdown(f"**{nazev}** ({gramaz})")
                         st.caption(f"Cena: {cena_ks:,.0f} Kč/ks".replace(",", " "))
                     with c2:
-                        st.markdown(f"Skladem: **{pocet} ks**")
+                        st.markdown(f"Skladem:\n**{pocet} ks**")
                     with c3:
                         delta_ks = st.number_input("Kusů", min_value=1, max_value=999, value=1, step=1, key=f"d_{pid}", label_visibility="collapsed")
                     with c4:
@@ -460,7 +478,7 @@ with tabs[0]:
             st.metric("💰 Celková hodnota mého skladu", f"{celkem_hodnota:,.0f} Kč".replace(",", " "))
 
 # ==============================================================================
-# ZÁLOŽKA 2: 👀 OSTATNÍ SKLADY & POPTAT (POUZE ČTENÍ + ODESLÁNÍ POPTÁVKY E-MAILEM)
+# ZÁLOŽKA 2: 👀 OSTATNÍ SKLADY & POPTAT (S OBRÁZKY)
 # ==============================================================================
 with tabs[1]:
     st.subheader("👀 Co mají na skladě ostatní")
@@ -480,23 +498,30 @@ with tabs[1]:
                 continue
             nazev = str(prod["nazev"])
             gramaz = str(prod["varianta_gramaz"])
+            img_url = str(prod.get("obrazek_url", "")).strip()
             if search_other and search_other.lower() not in nazev.lower() and search_other.lower() not in gramaz.lower():
                 continue
 
             p_z = zasoby_all[zasoby_all["produkt_id"].astype(str) == pid]
-            row_d = {"Produkt": nazev, "Gramáž": gramaz}
+            row_d = {"Obrázek": img_url, "Produkt": nazev, "Gramáž": gramaz}
             for sid, sname in sklad_id_to_name.items():
                 s_r = p_z[p_z["sklad_id"].astype(str) == sid]
                 row_d[sname] = int(pd.to_numeric(s_r["pocet"], errors="coerce").fillna(0).sum())
             rows_other.append(row_d)
 
         if rows_other:
-            st.dataframe(pd.DataFrame(rows_other), use_container_width=True, hide_index=True)
+            st.dataframe(
+                pd.DataFrame(rows_other),
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Obrázek": st.column_config.ImageColumn("Foto", width="small")
+                }
+            )
 
     st.divider()
     st.subheader("🛒 Poptat zboží od kolegy (pošle se mu e-mail)")
     
-    # Výběr jiného skladu (ne mého vlastního)
     other_sklady = {sid: sname for sid, sname in sklad_id_to_name.items() if sid != my_sklad_id}
     if not other_sklady:
         st.info("Zatím nejsou založeny žádné další sklady, od kterých by šlo poptávat.")
@@ -570,10 +595,9 @@ with tabs[1]:
                 st.rerun()
 
 # ==============================================================================
-# ZÁLOŽKA 3: 📖 KATALOG E-SHOPU & POTVRZENÍ POPTÁVEK
+# ZÁLOŽKA 3: 📖 KATALOG E-SHOPU S OBRÁZKY & POTVRZENÍ POPTÁVEK
 # ==============================================================================
 with tabs[2]:
-    # Čekající poptávky určené pro můj sklad (abych mohl potvrdit, že jsem zboží předal)
     if not df_historie.empty:
         ceka_df = df_historie[df_historie["stav"] == "CEKA"]
         if role == "manager" and my_sklad_id:
@@ -620,11 +644,14 @@ with tabs[2]:
     if kat_q:
         df_k_show = df_k_show[df_k_show["nazev"].astype(str).str.lower().str.contains(kat_q.lower())]
     st.dataframe(
-        df_k_show[["nazev", "varianta_gramaz", "kategorie", "cena", "url_zdroj"]].rename(columns={
-            "nazev": "Produkt", "varianta_gramaz": "Gramáž", "kategorie": "Kategorie", "cena": "Cena (Kč)", "url_zdroj": "Odkaz"
+        df_k_show[["obrazek_url", "nazev", "varianta_gramaz", "kategorie", "cena", "url_zdroj"]].rename(columns={
+            "obrazek_url": "Foto", "nazev": "Produkt", "varianta_gramaz": "Gramáž", "kategorie": "Kategorie", "cena": "Cena (Kč)", "url_zdroj": "Odkaz"
         }),
         use_container_width=True, hide_index=True,
-        column_config={"Odkaz": st.column_config.LinkColumn("E-shop")}
+        column_config={
+            "Foto": st.column_config.ImageColumn("Foto", width="small"),
+            "Odkaz": st.column_config.LinkColumn("E-shop")
+        }
     )
 
 # ==============================================================================
