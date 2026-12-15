@@ -602,6 +602,9 @@ def tab_add_stock(sklady, katalog, zasoby):
 
     ver = st.session_state.get("ver", 0)
     values = {}
+    hledat = st.text_input("🔍 Hledat produkt:", "")   # <--- PŘIDEJTE SEM (nad with st.form)
+    if hledat:                                         # <--- A SEM
+        cat = cat[cat["nazev"].str.contains(hledat, case=False, na=False)]
     with st.form(f"picker_form_{sid}"):
         st.caption("U produktů, které máte na skladu, zadejte počet kusů (0 = produkt na skladu nemáte). Potom uložte.")
 
@@ -609,11 +612,12 @@ def tab_add_stock(sklady, katalog, zasoby):
             pid = row["produkt_id"]
             with st.container(border=True):
                 st.markdown(card_html(row["nazev"], row["obrazek_url"]), unsafe_allow_html=True)
+                st.write(row['ceny'])
                 values[pid] = st.number_input(
                     "Kusů na skladu", min_value=0, step=1, value=int(cur.get(pid, 0)),
                     key=f"qty_{ver}_{sid}_{pid}",
                 )
-
+ 
         grid([r for _, r in cat.iterrows()], render)
         saved = st.form_submit_button("💾 Uložit stav skladu", type="primary", use_container_width=True)
 
